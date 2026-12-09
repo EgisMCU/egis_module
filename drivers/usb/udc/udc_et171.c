@@ -31,6 +31,8 @@
 
 LOG_MODULE_REGISTER(udc_et171, CONFIG_UDC_DRIVER_LOG_LEVEL);
 
+#include "udc_et171_xfer.h"
+
 /* USB device controller access from devicetree */
 #define DT_DRV_COMPAT egis_et171_usbd
 
@@ -292,10 +294,7 @@ static void udc_et171_ep0_transfer__cb_complete(struct CUSBD_Ep *ep, struct CUSB
 		if (req->status != 0) {
 			udc_submit_ep_event(dev, buf, -ECONNABORTED);
 		} else {
-			if (USB_EP_DIR_IS_OUT(ep->address)) {
-				net_buf_add(buf, req->actual);
-			}
-			udc_submit_ep_event(dev, buf, 0);
+			udc_et171_complete_buf(dev, ep->address, buf, req->actual);
 		}
 	}
 
@@ -320,10 +319,7 @@ static void udc_et171_epX_transfer__cb_complete(struct CUSBD_Ep *ep, struct CUSB
 	while (buf) {
 		LOG_INF("ep%02X_complete( %p : %u ) ep = %p, req = %p", ep->address, buf, req->actual, ep, req);
 		if (req->status == 0) {
-			if (USB_EP_DIR_IS_OUT(ep->address)) {
-				net_buf_add(buf, req->actual);
-			}
-			udc_submit_ep_event(dev, buf, 0);
+			udc_et171_complete_buf(dev, ep->address, buf, req->actual);
 			break;
 		}
 		udc_submit_ep_event(dev, buf, -ECONNABORTED);
