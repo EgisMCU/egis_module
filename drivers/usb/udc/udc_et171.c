@@ -19,6 +19,8 @@
 #include <zephyr/pm/policy.h>
 
 #include "udc_common.h"
+#include "udc_et171_queue.h"
+#include "udc_et171_xfer.h"
 
 #include <assert.h>
 #include <zephyr/logging/log.h>
@@ -249,12 +251,73 @@ static CUSBD_Callbacks callback = {
 	.usbRequestMemFree = mem_cb_free
 };
 #define NUM_OF_EP_MAX		DT_INST_PROP(0, num_bidir_endpoints)
+#define UDC_ET171_EP_OUT_MAX_MPS 64U
+#define UDC_ET171_BOUNCE_STRIDE  UDC_ROUND_UP(UDC_ET171_EP_OUT_MAX_MPS)
 
 static struct udc_ep_config ep_cfg_out[NUM_OF_EP_MAX];
 static struct udc_ep_config ep_cfg_in[NUM_OF_EP_MAX];
 
 static struct CH9_UsbEndpointDescriptor ep_desc_out[NUM_OF_EP_MAX];
 static struct CH9_UsbEndpointDescriptor ep_desc_in[NUM_OF_EP_MAX];
+
+UDC_STATIC_BUF_DEFINE(ep_out_bounce,
+		      NUM_OF_EP_MAX * UDC_ET171_BOUNCE_STRIDE);
+
+static uint8_t *udc_et171_get_out_bounce(uint8_t ep_addr)
+{
+	uint8_t ep_idx = USB_EP_GET_IDX(ep_addr);
+
+	if (!USB_EP_DIR_IS_OUT(ep_addr) || ep_idx >= NUM_OF_EP_MAX) {
+		return NULL;
+	}
+
+	return &ep_out_bounce[ep_idx * UDC_ET171_BOUNCE_STRIDE];
+}
+
+static int udc_et171_queue_buf(void *pD, CUSBD_Ep *ep, CUSBD_Req *req,
+			       const struct udc_ep_config *cfg,
+			       struct net_buf *buf)
+{
+	uint8_t *bounce_buf = udc_et171_get_out_bounce(cfg->addr);
+	uint16_t mps = udc_mps_ep_size(cfg);
+	uint8_t *dma_buf;
+	uint32_t dma_len;
+	uint32_t status;
+	int ret;
+
+	ret = udc_et171_prep_xfer(cfg->addr, mps, buf, bounce_buf,
+				  UDC_ET171_BOUNCE_STRIDE, &dma_buf, &dma_len);
+	if (ret != 0) {
+		LOG_ERR("ep%02X prep fail: %d (tailroom %zu, mps %u)",
+			cfg->addr, ret, net_buf_tailroom(buf), mps);
+		return ret;
+	}
+
+	ret = udc_et171_submit_req(pD, ep, req, dma_buf, dma_len, &status);
+	if (ret != 0) {
+		LOG_ERR("%s:%u Queue fail, status = %u", __func__, __LINE__, status);
+		return ret;
+	}
+
+	return 0;
+}
+
+static bool udc_et171_finish_req(const CUSBD_Ep *ep, const CUSBD_Req *req,
+				 struct net_buf *buf, int *err)
+{
+	uint8_t *bounce_buf = udc_et171_get_out_bounce(ep->address);
+	bool done;
+
+	done = udc_et171_finish_xfer(ep->address, buf, bounce_buf,
+				     req->buf, req->length, req->actual, err);
+	if (*err != 0) {
+		LOG_ERR("ep%02X OUT overflow: actual %u (tailroom %zu, req %u)",
+			ep->address, req->actual,
+			net_buf_tailroom(buf), req->length);
+	}
+
+	return done;
+}
 
 static CUSBD_Ep *udc_et171_get_usbd_ep(void *privateData, uint8_t ep_addr) {
 	const CUSBD_OBJ * drv = CUSBD_GetInstance(); // get driver handle
@@ -292,10 +355,10 @@ static void udc_et171_ep0_transfer__cb_complete(struct CUSBD_Ep *ep, struct CUSB
 		if (req->status != 0) {
 			udc_submit_ep_event(dev, buf, -ECONNABORTED);
 		} else {
-			if (USB_EP_DIR_IS_OUT(ep->address)) {
-				net_buf_add(buf, req->actual);
-			}
-			udc_submit_ep_event(dev, buf, 0);
+			int err;
+
+			(void)udc_et171_finish_req(ep, req, buf, &err);
+			udc_submit_ep_event(dev, buf, err);
 		}
 	}
 
@@ -307,52 +370,29 @@ static void udc_et171_ep0_transfer__cb_complete(struct CUSBD_Ep *ep, struct CUSB
 static void udc_et171_epX_transfer__cb_complete(struct CUSBD_Ep *ep, struct CUSBD_Req * req)  {
 	const struct device *dev = req->context;
 	const CUSBD_OBJ * drv = CUSBD_GetInstance(); // get driver handle
-	struct udc_data *data = dev->data;
-	void* pD = data->priv;
 
 	assert(USB_EP_GET_IDX(ep->address) != 0); // not control ep
 
 	struct udc_ep_config *cfg = udc_get_ep_cfg(dev, ep->address);
-	// lock
-	struct net_buf* buf = udc_buf_get(cfg);
-	// unlock
 
-	while (buf) {
-		LOG_INF("ep%02X_complete( %p : %u ) ep = %p, req = %p", ep->address, buf, req->actual, ep, req);
-		if (req->status == 0) {
-			if (USB_EP_DIR_IS_OUT(ep->address)) {
-				net_buf_add(buf, req->actual);
+	if (req->status == 0) {
+		struct net_buf *buf = udc_buf_peek(cfg);
+
+		if (buf) {
+			int err;
+
+			LOG_INF("ep%02X_complete( %p : %u ) ep = %p, req = %p",
+				ep->address, buf, req->actual, ep, req);
+			if (udc_et171_finish_req(ep, req, buf, &err)) {
+				buf = udc_buf_get(cfg);
+				udc_submit_ep_event(dev, buf, err);
 			}
-			udc_submit_ep_event(dev, buf, 0);
-			break;
 		}
-		udc_submit_ep_event(dev, buf, -ECONNABORTED);
-		// lock
-		buf = udc_buf_get(cfg); // drop next
-		// unlock
-	}
-
-	// lock
-	buf = udc_buf_peek(cfg);
-	if (buf) {
-		size_t transfer_size = USB_EP_DIR_IS_OUT(ep->address) ? net_buf_tailroom(buf) : buf->len;
-		// unlock
-		req->buf = buf->data;
-		req->dma = (uintptr_t)buf->data;
-		req->length = transfer_size;
-		req->streamId = 0;
-
-		LOG_INF("ep%02X_complete( %p : %u )::reqQueue( ep = %p, req = %p)", ep->address, buf, buf->len, ep, req);
-
-		LOCK_PROCESS(queue_transfer);
-		ep->ops->reqQueue(pD, ep, req);
-		UNLOCK_PROCESS(queue_transfer);
-
 	} else {
-		udc_ep_set_busy(cfg, false);
-		// unlock
-		drv->reqFree(pD, ep, req);
+		udc_ep_cancel_queued(dev, cfg);
 	}
+
+	udc_et171_rearm_epx(dev, drv, ep, req, cfg, udc_et171_queue_buf);
 }
 
 static void udc_et171_transfer__cb_complete(struct CUSBD_Ep *ep, struct CUSBD_Req * req)  {
@@ -388,15 +428,11 @@ static void work_cb_complete(struct CUSBD_Ep *ep, struct CUSBD_Req * req) {
 
 			struct udc_ep_config *cfg = udc_get_ep_cfg(dev, ep->address);
 			struct net_buf* buf = udc_buf_peek(cfg);
-			uint32_t status;
 
 			if (buf && udc_ep_buf_has_zlp(buf)) {
 				udc_ep_buf_clear_zlp(buf);
-				req->length = 0;
-				LOCK_PROCESS(queue_transfer);
-				status = ep->ops->reqQueue(pD, ep, req);
-				UNLOCK_PROCESS(queue_transfer);
-				if (status == 0) {
+				if (udc_et171_submit_req(pD, ep, req, buf->data, 0,
+							 NULL) == 0) {
 					return;
 				}
 			}
@@ -456,33 +492,23 @@ static int udc_et171_ep_enqueue(const struct device *dev, struct udc_ep_config *
 	}
 
 	int ret = 0;
-	uint32_t status;
-	uint32_t transfer_size = USB_EP_DIR_IS_OUT(cfg->addr) ? net_buf_tailroom(buf) : buf->len;
 	CUSBD_Ep *ep = udc_et171_get_usbd_ep(pD, cfg->addr);
-	CUSBD_Req* req = NULL;
+	CUSBD_Req *req = NULL;
+
 	drv->reqAlloc(pD, ep, &req);
 	if (!req) {
 		ret = -ENOMEM;
 		goto exit;
 	}
 
-	req->buf = buf->data;
-	req->dma = (uintptr_t)buf->data;
-	req->context = (void*)dev;
+	req->context = (void *)dev;
 	req->complete = udc_et171_transfer__cb_complete;
-	req->length = transfer_size;
-	req->streamId = 0;
 
 	LOG_INF("ep%02X_enqueue()::reqQueue( ep = %p, req = %p)", cfg->addr, ep, req);
 
-	LOCK_PROCESS(queue_transfer);
-	status = ep->ops->reqQueue(pD, ep, req);
-	UNLOCK_PROCESS(queue_transfer);
-	
-	if (status != 0) {
-		LOG_ERR("%s:%u Queue fail, status = %d\n", __func__, __LINE__, status);
+	ret = udc_et171_queue_buf(pD, ep, req, cfg, buf);
+	if (ret != 0) {
 		drv->reqFree(pD, ep, req);
-		ret = -EINVAL;
 		goto exit;
 	}
 
@@ -706,7 +732,8 @@ static int udc_et171_init(const struct device *dev)
 	}
 	data->priv = pD;
 
-	if (udc_ep_enable_internal(dev, USB_CONTROL_EP_OUT, USB_EP_TYPE_CONTROL, 64, 0)) {
+	if (udc_ep_enable_internal(dev, USB_CONTROL_EP_OUT, USB_EP_TYPE_CONTROL,
+				   UDC_ET171_EP_OUT_MAX_MPS, 0)) {
 		LOG_ERR("Failed to enable control out endpoint");
 		return -EIO;
 	}
@@ -792,12 +819,12 @@ static int udc_et171_driver_init(const struct device *dev)
 		ep_cfg_out[i].caps.out = 1;
 		if (i == 0) {
 			ep_cfg_out[i].caps.control = 1;
-			ep_cfg_out[i].caps.mps = 64;
+			ep_cfg_out[i].caps.mps = UDC_ET171_EP_OUT_MAX_MPS;
 		} else {
 			ep_cfg_out[i].caps.bulk = 1;
 			ep_cfg_out[i].caps.interrupt = 1;
 			ep_cfg_out[i].caps.iso = 1;
-			ep_cfg_out[i].caps.mps = 64;
+			ep_cfg_out[i].caps.mps = UDC_ET171_EP_OUT_MAX_MPS;
 		}
 
 		ep_cfg_out[i].addr = USB_EP_DIR_OUT | i;
