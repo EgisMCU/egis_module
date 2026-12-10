@@ -326,8 +326,6 @@ static void udc_et171_ep0_transfer__cb_complete(struct CUSBD_Ep *ep, struct CUSB
 static void udc_et171_epX_transfer__cb_complete(struct CUSBD_Ep *ep, struct CUSBD_Req * req)  {
 	const struct device *dev = req->context;
 	const CUSBD_OBJ * drv = CUSBD_GetInstance(); // get driver handle
-	struct udc_data *data = dev->data;
-	void* pD = data->priv;
 
 	assert(USB_EP_GET_IDX(ep->address) != 0); // not control ep
 
@@ -351,15 +349,7 @@ static void udc_et171_epX_transfer__cb_complete(struct CUSBD_Ep *ep, struct CUSB
 		// unlock
 	}
 
-	buf = udc_buf_peek(cfg);
-	if (buf) {
-		LOG_INF("ep%02X_complete( %p : %u )::reqQueue( ep = %p, req = %p)",
-			ep->address, buf, buf->len, ep, req);
-		(void)udc_et171_queue_buf(pD, ep, req, cfg, buf);
-	} else {
-		udc_ep_set_busy(cfg, false);
-		drv->reqFree(pD, ep, req);
-	}
+	udc_et171_rearm_epx(dev, drv, ep, req, cfg, udc_et171_queue_buf);
 }
 
 static void udc_et171_transfer__cb_complete(struct CUSBD_Ep *ep, struct CUSBD_Req * req)  {

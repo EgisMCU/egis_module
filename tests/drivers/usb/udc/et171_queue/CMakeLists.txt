@@ -7,6 +7,7 @@ project(udc_et171_queue)
 
 target_include_directories(app PRIVATE
   ${CMAKE_CURRENT_LIST_DIR}/../../../../../drivers/usb/udc
+  ${ZEPHYR_BASE}/drivers/usb/udc
   ${CMAKE_CURRENT_LIST_DIR}/../../../../../../egis/et171/inc
 )
 target_sources(app PRIVATE src/main.c)
